@@ -45,30 +45,71 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 
+import psycopg
+from psycopg.rows import dict_row
+
+
 class Database:
-    """SQLite uslubidagi kichik adapter: mavjud bot so‘rovlarini PostgreSQL'da ishlatadi."""
     def __init__(self, url: str):
         if url.startswith("postgres://"):
             url = "postgresql://" + url[len("postgres://"):]
-        self.conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
+        self.url = url
+        self.conn = None
         self.in_explicit_transaction = False
+        self._connect()
+
+    def _connect(self):
+        if self.conn is not None and not self.conn.closed:
+            return
+        self.conn = psycopg.connect(
+            self.url,
+            row_factory=dict_row,
+            connect_timeout=15,
+        )
+        self.in_explicit_transaction = False
+
+    def _reconnect(self):
+        try:
+            if self.conn is not None:
+                self.conn.close()
+        except Exception:
+            pass
+        self.conn = None
+        self.in_explicit_transaction = False
+        self._connect()
 
     def execute(self, sql: str, params=()):
         normalized = sql.strip()
         if normalized.upper() == "BEGIN IMMEDIATE":
             normalized = "BEGIN"
-        cursor = self.conn.cursor()
-        try:
-            cursor.execute(normalized.replace("?", "%s"), params)
-            if normalized.upper().startswith("BEGIN"):
-                self.in_explicit_transaction = True
-            elif not self.in_explicit_transaction:
-                self.conn.commit()
-            return cursor
-        except Exception:
-            if not self.in_explicit_transaction:
-                self.conn.rollback()
-            raise
+        query = normalized.replace("?", "%s")
+
+        for attempt in range(2):
+            self._connect()
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(query, params)
+                if normalized.upper().startswith("BEGIN"):
+                    self.in_explicit_transaction = True
+                elif not self.in_explicit_transaction:
+                    self.conn.commit()
+                return cursor
+            except psycopg.OperationalError:
+                if self.in_explicit_transaction or attempt == 1:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                    self._reconnect()
+                    raise
+                self._reconnect()
+            except Exception:
+                if not self.in_explicit_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                raise
 
     def executescript(self, script: str):
         for statement in script.split(";"):
@@ -76,16 +117,16 @@ class Database:
                 self.execute(statement)
 
     def commit(self):
+        self._connect()
         self.conn.commit()
         self.in_explicit_transaction = False
 
     def rollback(self):
-        self.conn.rollback()
+        if self.conn is not None and not self.conn.closed:
+            self.conn.rollback()
         self.in_explicit_transaction = False
 
-
 db = Database(DATABASE_URL)
-
 
 def init_db():
     db.executescript("""
